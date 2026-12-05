@@ -75,7 +75,7 @@ struct WireMessage: Sendable, Hashable {
     }
 
     let role: Role
-    let content: String
+    var content: String
     /// Images and document text that belong to this message.
     var attachments: [WireAttachment] = []
     /// Function calls when this is an assistant tool-call message.
@@ -83,6 +83,10 @@ struct WireMessage: Sendable, Hashable {
     /// The call id and name when this is a tool-result message.
     var toolCallID: String? = nil
     var toolName: String? = nil
+    /// The persisted `Message` this wire message came from, when there is one.
+    /// Lets the local service verify a cached session still matches the
+    /// persisted transcript before reusing it.
+    var id: UUID? = nil
 }
 
 /// Token counts reported by the provider for one request.
@@ -123,6 +127,9 @@ enum StreamEvent: Sendable {
     case reasoning(String)
     case usage(TokenUsage)
     case toolCalls([FunctionToolCall], usage: TokenUsage? = nil)
+    /// The model produced output this app could not use (a rejected tool
+    /// call). Surfaced as a failed turn instead of a silent blank bubble.
+    case failure(String)
 }
 
 /// A local on-device model, with its source repository and storage footprint.
@@ -206,8 +213,15 @@ struct LocalModelInfo: Identifiable, Hashable, Sendable {
 
 /// Records where Hugging Face snapshots live, keyed by repository ID,
 /// so downloaded state survives across launches.
+///
+/// Snapshots live in a non-purgeable cache under Application Support
+/// (`LocalModels/huggingface/hub`, the standard Python-style layout).
+/// The recorded absolute paths are only a fallback: discovery derives
+/// the snapshot from the cache layout (`refs/main` -> commit hash ->
+/// `snapshots/<hash>`) so records survive container moves.
 enum LocalModelDownloadStore {
     private static let key = "localModelSnapshots"
+    private static let migratedKey = "localModelCacheMigratedToAppSupport"
 
     static var snapshots: [String: String] {
         get { UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:] }
@@ -220,17 +234,112 @@ enum LocalModelDownloadStore {
         snapshots = map
     }
 
-    static func snapshotURL(for repositoryID: String) -> URL? {
-        guard let path = snapshots[repositoryID] else { return nil }
-        let url = URL(fileURLWithPath: path, isDirectory: true)
-        let hasWeights = (try? FileManager.default.contentsOfDirectory(atPath: path).contains { $0.hasSuffix(".safetensors") }) ?? false
-        return hasWeights ? url : nil
-    }
-
     static func remove(repositoryID: String) {
         var map = snapshots
         map.removeValue(forKey: repositoryID)
         snapshots = map
+    }
+
+    /// The hub cache root inside Application Support (never purged by iOS,
+    /// unlike `Library/Caches` where early builds downloaded).
+    static var hubCacheDirectory: URL {
+        LocalModelCatalog.localModelsDirectory
+            .appendingPathComponent("huggingface/hub", isDirectory: true)
+    }
+
+    /// `models--<org>--<name>` for a repository ID, per the hub layout.
+    static func repoCacheDirectory(for repositoryID: String) -> URL {
+        hubCacheDirectory.appendingPathComponent(
+            "models--" + repositoryID.replacingOccurrences(of: "/", with: "--"),
+            isDirectory: true
+        )
+    }
+
+    /// The ready snapshot for a repository: derived from the cache layout
+    /// first, then the recorded path as a legacy fallback.
+    static func snapshotURL(for repositoryID: String) -> URL? {
+        if let derived = derivedSnapshotURL(for: repositoryID) {
+            return derived
+        }
+        guard let path = snapshots[repositoryID] else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        return isReadySnapshot(url) ? url : nil
+    }
+
+    private static func derivedSnapshotURL(for repositoryID: String) -> URL? {
+        let repoDirectory = repoCacheDirectory(for: repositoryID)
+        let snapshotsDirectory = repoDirectory.appendingPathComponent("snapshots", isDirectory: true)
+        // `refs/main` holds the commit hash of the downloaded revision.
+        if let data = try? Data(contentsOf: repoDirectory.appendingPathComponent("refs/main")),
+           let hash = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !hash.isEmpty {
+            let candidate = snapshotsDirectory.appendingPathComponent(hash, isDirectory: true)
+            if isReadySnapshot(candidate) { return candidate }
+        }
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: snapshotsDirectory, includingPropertiesForKeys: [.isDirectoryKey]
+        ) else { return nil }
+        return entries
+            .filter { $0.hasDirectoryPath }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .first(where: isReadySnapshot)
+    }
+
+    /// A snapshot counts as downloaded only when its config and tokenizer
+    /// are present and every weight file (and every shard named by the
+    /// index, when sharded) resolves to a real blob behind its symlink.
+    static func isReadySnapshot(_ url: URL) -> Bool {
+        let fileManager = FileManager.default
+        guard let files = try? fileManager.contentsOfDirectory(atPath: url.path) else { return false }
+        guard files.contains("config.json") else { return false }
+        guard files.contains("tokenizer.json") || files.contains("tokenizer_config.json") else { return false }
+        let weights = files.filter { $0.hasSuffix(".safetensors") }
+        guard !weights.isEmpty else { return false }
+        func resolves(_ name: String) -> Bool {
+            fileManager.fileExists(atPath: url.appendingPathComponent(name).resolvingSymlinksInPath().path)
+        }
+        guard weights.allSatisfy(resolves) else { return false }
+        if files.contains("model.safetensors.index.json"),
+           let data = try? Data(contentsOf: url.appendingPathComponent("model.safetensors.index.json")),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let weightMap = object["weight_map"] as? [String: String] {
+            guard Set(weightMap.values).allSatisfy(resolves) else { return false }
+        }
+        return true
+    }
+
+    /// One-time move of downloads made by early builds into the purgeable
+    /// caches directory, into the Application Support hub cache.
+    static func migrateLegacyCacheIfNeeded() {
+        guard !UserDefaults.standard.bool(forKey: migratedKey) else { return }
+        defer { UserDefaults.standard.set(true, forKey: migratedKey) }
+        let fileManager = FileManager.default
+        guard let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let legacy = caches.appendingPathComponent("huggingface/hub", isDirectory: true)
+        guard fileManager.fileExists(atPath: legacy.path) else { return }
+        let target = hubCacheDirectory
+        try? fileManager.createDirectory(at: target, withIntermediateDirectories: true)
+        guard let entries = try? fileManager.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) else { return }
+        for entry in entries where entry.lastPathComponent.hasPrefix("models--") {
+            let destination = target.appendingPathComponent(entry.lastPathComponent)
+            if fileManager.fileExists(atPath: destination.path) { continue }
+            try? fileManager.moveItem(at: entry, to: destination)
+        }
+    }
+
+    /// Deletes every byte belonging to a repository: the whole cache
+    /// directory (blobs included, not just snapshot symlinks), any legacy
+    /// recorded snapshot's repository root, and the recorded path itself.
+    static func deleteRepository(_ repositoryID: String) {
+        let fileManager = FileManager.default
+        try? fileManager.removeItem(at: repoCacheDirectory(for: repositoryID))
+        if let path = snapshots[repositoryID] {
+            let snapshot = URL(fileURLWithPath: path, isDirectory: true)
+            // .../models--<org>--<name>/snapshots/<hash>
+            let repositoryRoot = snapshot.deletingLastPathComponent().deletingLastPathComponent()
+            try? fileManager.removeItem(at: repositoryRoot)
+        }
+        remove(repositoryID: repositoryID)
     }
 }
 
@@ -404,18 +513,10 @@ enum LocalModelCatalog {
     static var localModelsDirectory: URL { installedModelURLs()[0] }
 
     static func withDownloadedPaths(_ models: [LocalModelInfo]) -> [LocalModelInfo] {
-        let base = localModelsDirectory
+        LocalModelDownloadStore.migrateLegacyCacheIfNeeded()
         return models.map { model in
-            let candidate = base.appendingPathComponent(model.id, isDirectory: true)
-            let hasWeights = (try? FileManager.default.contentsOfDirectory(atPath: candidate.path).contains { $0.hasSuffix(".safetensors") }) ?? false
             var copy = model
-            if hasWeights {
-                copy.downloadedDirectory = candidate
-            } else if let snapshot = LocalModelDownloadStore.snapshotURL(for: model.repositoryID) {
-                copy.downloadedDirectory = snapshot
-            } else {
-                copy.downloadedDirectory = nil
-            }
+            copy.downloadedDirectory = LocalModelDownloadStore.snapshotURL(for: model.repositoryID)
             return copy
         }
     }
@@ -430,35 +531,48 @@ enum LocalModelCatalog {
         withDownloadedPaths(presetModels)
     }
 
-    /// Any other downloaded model ID whose directory does not match a preset.
+    /// Downloaded repositories that are not presets, discovered from the
+    /// hub cache layout (`models--<org>--<name>` directories with a ready
+    /// snapshot). Their id is the repository ID itself.
     static func customInstalledModels() -> [LocalModelInfo] {
-        let base = localModelsDirectory
+        LocalModelDownloadStore.migrateLegacyCacheIfNeeded()
         let presetIDs = Set(presetModels.map(\.repositoryID))
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: base.path) else { return [] }
+        let hubDirectory = LocalModelDownloadStore.hubCacheDirectory
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: hubDirectory, includingPropertiesForKeys: [.isDirectoryKey]
+        ) else { return [] }
         return entries.compactMap { entry -> LocalModelInfo? in
-            let url = base.appendingPathComponent(entry, isDirectory: true)
-            let files = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
-            guard files.contains(where: { $0.hasSuffix(".safetensors") }) else { return nil }
+            let name = entry.lastPathComponent
+            guard name.hasPrefix("models--") else { return nil }
+            let remainder = String(name.dropFirst(8))
+            let parts = remainder.components(separatedBy: "--")
+            guard parts.count >= 2 else { return nil }
+            let repositoryID = parts[0] + "/" + parts.dropFirst().joined(separator: "--")
+            guard !presetIDs.contains(repositoryID) else { return nil }
+            guard let snapshot = LocalModelDownloadStore.snapshotURL(for: repositoryID) else { return nil }
             var size: Int64 = 0
-            (try? FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]))?.forEach { item in
-                if let itemURL = item as? URL, let v = try? itemURL.resourceValues(forKeys: [.fileSizeKey]),
-                   let fileSize = v.fileSize { size += Int64(fileSize) }
+            (try? FileManager.default.enumerator(at: entry, includingPropertiesForKeys: [.fileSizeKey]))?.forEach { item in
+                if let itemURL = item as? URL,
+                   let values = try? itemURL.resourceValues(forKeys: [.fileSizeKey]),
+                   let fileSize = values.fileSize {
+                    size += Int64(fileSize)
+                }
             }
-            let repoPart = entry.replacingOccurrences(of: "__", with: "/")
-            guard !presetIDs.contains(repoPart) else { return nil }
             return LocalModelInfo(
-                id: entry,
-                displayName: entry.replacingOccurrences(of: "__", with: "/").components(separatedBy: "/").last ?? entry,
-                repositoryID: repoPart,
+                id: repositoryID,
+                displayName: parts.last ?? repositoryID,
+                repositoryID: repositoryID,
                 downloadSizeBytes: size,
                 runtimeMemoryEstimate: max(size, 500_000_000),
                 summary: "Imported from Hugging Face.",
                 bestFor: ["Custom evaluation"],
                 parameters: "Unknown",
-                downloadedDirectory: url
+                downloadedDirectory: snapshot
             )
         }
+        .sorted { $0.displayName < $1.displayName }
     }
+
 }
 
 /// Everything needed for one local generation turn.
@@ -468,19 +582,25 @@ struct ChatRequest: Sendable {
     let systemPrompt: String?
     let tools: [FunctionToolDefinition]
     let temperature: Double?
+    /// The still-empty assistant placeholder's persistent id. The local
+    /// service records it as consumed so the next turn feeds only genuinely
+    /// new messages (the generated answer is already in the session).
+    var pendingAssistantID: UUID? = nil
 
     init(
         model: LocalModelInfo,
         messages: [WireMessage],
         systemPrompt: String? = nil,
         temperature: Double? = nil,
-        tools: [FunctionToolDefinition] = []
+        tools: [FunctionToolDefinition] = [],
+        pendingAssistantID: UUID? = nil
     ) {
         self.model = model
         self.messages = messages
         self.systemPrompt = systemPrompt
         self.temperature = temperature
         self.tools = tools
+        self.pendingAssistantID = pendingAssistantID
     }
 }
 

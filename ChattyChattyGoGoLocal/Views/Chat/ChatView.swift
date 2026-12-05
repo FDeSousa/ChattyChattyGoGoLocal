@@ -87,12 +87,15 @@ struct ChatView: View {
                     Divider()
 
                     Button(role: .destructive) {
+                        viewModel.stop()
                         modelContext.delete(conversation)
                         try? modelContext.save()
+                        LocalModelService.shared.dropSession(conversationID: conversation.id)
                         dismiss()
                     } label: {
                         Label("Delete chat", systemImage: "trash")
                     }
+                    .disabled(viewModel.isStreaming)
                 } label: {
                     Label("More", systemImage: "ellipsis.circle")
                 }
@@ -145,10 +148,11 @@ struct ChatView: View {
                     model: viewModel.model,
                     isStreaming: viewModel.isStreaming,
                     onSend: {
-                        viewModel.send(attachments: pendingAttachments)
-                        pendingAttachments = []
-                        attachmentError = nil
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if viewModel.send(attachments: pendingAttachments) {
+                            pendingAttachments = []
+                            attachmentError = nil
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
                     },
                     onStop: {
                         viewModel.stop()
@@ -223,6 +227,9 @@ struct ChatView: View {
         .task {
             viewModel.configure(conversation: conversation, context: modelContext, appState: appState)
         }
+        .onDisappear {
+            viewModel.handleDisappear()
+        }
     }
 
     // MARK: - Pieces
@@ -252,7 +259,9 @@ struct ChatView: View {
                         onCopy: {
                             Clipboard.copy(message.content)
                         },
-                        onRegenerate: message.role == .assistant && !viewModel.isStreaming ? { viewModel.regenerate() } : nil,
+                        onRegenerate: message.role == .assistant
+                            && message.id == messages.last(where: { $0.role == .assistant })?.id
+                            && !viewModel.isStreaming ? { viewModel.regenerate() } : nil,
                         onDelete: {
                             viewModel.deleteMessage(message)
                         },
@@ -351,7 +360,7 @@ struct ChatView: View {
             case .image:
                 continue
             case .video, .audio:
-                return "\(attachment.name) cannot be understood by this local text model. The text is still sent."
+                return "\(attachment.name) cannot be understood by this local text model — only a note about it will be sent."
             case .document:
                 continue
             }

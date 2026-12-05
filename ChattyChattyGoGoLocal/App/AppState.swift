@@ -36,15 +36,21 @@ final class AppState {
         refreshLocalModels()
     }
 
-    /// Re-scan the on-disk model library.
+    /// Re-scan the on-disk model library (presets + custom imports).
     func refreshLocalModels() {
-        localModels = LocalModelCatalog.allModels()
-        // Prefer downloaded presets as the default when nothing is set.
-        if defaultModelID.isEmpty {
-            if let firstDownloaded = localModels.first(where: { $0.isDownloaded })?.id {
-                defaultModelID = firstDownloaded
-                Preferences.defaultModelID = firstDownloaded
-            }
+        LocalModelDownloadStore.migrateLegacyCacheIfNeeded()
+        let presets = LocalModelCatalog.allModels()
+        let presetIDs = Set(presets.map(\.id))
+        let customs = LocalModelCatalog.customInstalledModels()
+            .filter { !presetIDs.contains($0.id) }
+        localModels = presets + customs
+        // Keep the default pointing at a downloaded model: when nothing is
+        // set, or the stored default was deleted / never downloaded while
+        // another model is available, fall back to the first downloaded one.
+        let defaultIsUsable = localModels.contains { $0.id == defaultModelID && $0.isDownloaded }
+        if !defaultIsUsable, let firstDownloaded = localModels.first(where: { $0.isDownloaded })?.id {
+            defaultModelID = firstDownloaded
+            Preferences.defaultModelID = firstDownloaded
         }
     }
 

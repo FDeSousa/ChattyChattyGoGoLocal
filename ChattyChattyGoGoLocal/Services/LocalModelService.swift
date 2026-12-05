@@ -3,6 +3,7 @@ import HuggingFace
 import MLXLLM
 import MLXLMCommon
 import Tokenizers
+import UIKit
 
 enum LocalModelServiceError: LocalizedError, Sendable {
     case downloadFailed(String)
@@ -58,27 +59,39 @@ private struct HubBridge: MLXLMCommon.Downloader {
     }
 }
 
+/// Tokenizer access is serialized: MLX may call from generation workers while
+/// another conversation renders its prompt, and not every swift-transformers
+/// backend documents itself thread-safe.
 private struct TokenizerBridge: MLXLMCommon.Tokenizer {
     private let upstream: any Tokenizers.Tokenizer
+    private let lock = NSLock()
 
     init(_ upstream: any Tokenizers.Tokenizer) {
         self.upstream = upstream
     }
 
     func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-        upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
+        lock.lock()
+        defer { lock.unlock() }
+        return upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
     }
 
     func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
-        upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens)
+        lock.lock()
+        defer { lock.unlock() }
+        return upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens)
     }
 
     func convertTokenToId(_ token: String) -> Int? {
-        upstream.convertTokenToId(token)
+        lock.lock()
+        defer { lock.unlock() }
+        return upstream.convertTokenToId(token)
     }
 
     func convertIdToToken(_ id: Int) -> String? {
-        upstream.convertIdToToken(id)
+        lock.lock()
+        defer { lock.unlock() }
+        return upstream.convertIdToToken(id)
     }
 
     var bosToken: String? { upstream.bosToken }
@@ -90,6 +103,8 @@ private struct TokenizerBridge: MLXLMCommon.Tokenizer {
         tools: [[String: any Sendable]]?,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
         do {
             return try upstream.applyChatTemplate(
                 messages: messages, tools: tools, additionalContext: additionalContext)
@@ -108,14 +123,26 @@ private struct TransformersLoader: MLXLMCommon.TokenizerLoader {
     }
 }
 
+/// What a persistent `ChatSession` has already consumed, keyed by persisted
+/// message identity. A session may be reused only when the new request's
+/// messages are an exact prefix-extension of this record (same ids, same
+/// content hashes, same instructions and tools); anything else — an edit, a
+/// deletion, a regeneration, a trimmed window — rebuilds the session from
+/// the persisted transcript. The last entry may be the generated assistant
+/// placeholder, whose hash is unknown until the reply exists (`nil`).
+struct SessionFedState: Equatable, Sendable {
+    var ids: [UUID?]
+    var hashes: [Int?]
+    var instructionsHash: Int
+    var toolsHash: Int
+}
+
 /// MLX-backed chat generation with one persistent session per conversation.
 ///
-/// A `ChatSession` retains its KV cache across turns. The app hands it each
-/// turn's new messages only; the session accumulates its own transcript.
-/// Tool-result turns continue the same session.
-///
-/// Best delivered through `AsyncThrowingStream` so the caller (on the main
-/// actor) can iterate without `@Sendable` captures of SwiftData objects.
+/// A `ChatSession` retains its KV cache across turns. Reuse is verified by
+/// message identity + content hash (see `SessionFedState`), never by count,
+/// so editing or deleting history can never silently corrupt the transcript
+/// the model sees. Tool-result turns continue the same session.
 @MainActor
 final class LocalModelService {
     static let shared = LocalModelService()
@@ -123,31 +150,107 @@ final class LocalModelService {
     private var containers: [String: ModelContainer] = [:]
     /// One session per conversation ID + model ID.
     private var sessions: [String: ChatSession] = [:]
-    /// How many persisted messages each session has already consumed.
-    private var fedCounts: [String: Int] = [:]
+    private var fedStates: [String: SessionFedState] = [:]
+    /// Conversations with a generation currently in flight. `ChatSession` is
+    /// not thread-safe, so a second stream for the same key is refused.
+    private var inFlightKeys: Set<String> = []
+    /// In-flight loads, so concurrent requests for one model share a single
+    /// download/container instead of double-loading the weights.
+    private var loadingTasks: [String: Task<ModelContainer, Error>] = [:]
 
-    private var downloader: any MLXLMCommon.Downloader { HubBridge(HuggingFace.HubClient()) }
+    private let hubClient: HuggingFace.HubClient
+
+    private var downloader: any MLXLMCommon.Downloader { HubBridge(hubClient) }
     private var tokenizerLoader: any MLXLMCommon.TokenizerLoader { TransformersLoader() }
+
+    init() {
+        LocalModelDownloadStore.migrateLegacyCacheIfNeeded()
+        hubClient = HubClient(cache: HubCache(cacheDirectory: LocalModelDownloadStore.hubCacheDirectory))
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.unloadAll()
+                CodeHighlighter.shared.clearCache()
+            }
+        }
+    }
 
     private func sessionKey(modelID: String, conversationID: UUID) -> String {
         "\(modelID)::\(conversationID.uuidString)"
     }
 
+    // MARK: - Lifecycle
+
     /// Drop cached sessions and containers. Stored model files remain.
     func unloadAll() {
         sessions.removeAll()
         containers.removeAll()
-        fedCounts.removeAll()
+        fedStates.removeAll()
     }
 
+    /// Drop everything held for one model (its container and sessions).
+    func unload(modelID: String) {
+        containers.removeValue(forKey: modelID)
+        dropSessions(forModel: modelID)
+    }
+
+    /// Drop the session for one conversation (deleted, edited, regenerated,
+    /// or its model changed): the next turn rebuilds it from persisted history.
+    func dropSession(conversationID: UUID) {
+        let suffix = "::\(conversationID.uuidString)"
+        sessions = sessions.filter { !$0.key.hasSuffix(suffix) }
+        fedStates = fedStates.filter { !$0.key.hasSuffix(suffix) }
+    }
+
+    func dropSessions(forModel modelID: String) {
+        let prefix = "\(modelID)::"
+        sessions = sessions.filter { !$0.key.hasPrefix(prefix) }
+        fedStates = fedStates.filter { !$0.key.hasPrefix(prefix) }
+    }
+
+    // MARK: - Loading
+
     /// Downloads the model when necessary and loads it for inference.
-    func load(model: LocalModelInfo, onProgress: ((Double) -> Void)? = nil) async throws -> ModelContainer {
+    /// Concurrent loads of the same model coalesce into one, and loading a
+    /// model evicts every other resident container so at most one model's
+    /// weights stay in memory (switching models reloads from the page cache).
+    func load(
+        model: LocalModelInfo,
+        onProgress: (@MainActor (Double) -> Void)? = nil
+    ) async throws -> ModelContainer {
+        if let cached = containers[model.id] { return cached }
+        if let existing = loadingTasks[model.id] {
+            return try await existing.value
+        }
+        let task = Task { try await self.loadInternal(model: model, onProgress: onProgress) }
+        loadingTasks[model.id] = task
+        do {
+            let container = try await task.value
+            loadingTasks.removeValue(forKey: model.id)
+            return container
+        } catch {
+            loadingTasks.removeValue(forKey: model.id)
+            throw error
+        }
+    }
+
+    private func loadInternal(
+        model: LocalModelInfo,
+        onProgress: (@MainActor (Double) -> Void)?
+    ) async throws -> ModelContainer {
         if let cached = containers[model.id] { return cached }
 
         let configuration: ModelConfiguration
-        if let directory = model.downloadedDirectory {
+        if let directory = model.downloadedDirectory,
+           LocalModelDownloadStore.isReadySnapshot(directory) {
             configuration = ModelConfiguration(directory: directory)
         } else {
+            // Never trust a preset directory that is not actually ready:
+            // fall through to the downloader (this is what lets a custom
+            // import with no files yet download instead of failing).
             configuration = ModelConfiguration(id: model.repositoryID, revision: model.revision ?? "main")
         }
 
@@ -156,33 +259,106 @@ final class LocalModelService {
                 from: downloader,
                 using: tokenizerLoader,
                 configuration: configuration,
-                useLatest: false
+                useLatest: false,
+                progressHandler: { progress in
+                    let fraction = min(1, max(0, progress.fractionCompleted))
+                    Task { @MainActor in onProgress?(fraction) }
+                }
             )
-            _ = onProgress
+            // One resident model at a time: evict the previous model's
+            // container and sessions before recording the new one.
+            for otherID in containers.keys where otherID != model.id {
+                unload(modelID: otherID)
+            }
             containers[model.id] = container
             return container
+        } catch let error as LocalModelServiceError {
+            throw error
+        } catch let error as URLError {
+            throw LocalModelServiceError.downloadFailed(error.localizedDescription)
         } catch {
             throw LocalModelServiceError.loadFailed(error.localizedDescription)
         }
     }
 
+    // MARK: - Session-feed verification (pure, testable)
+
+    nonisolated static func messageHash(_ message: WireMessage) -> Int {
+        var hasher = Hasher()
+        hasher.combine(message.role.rawValue)
+        hasher.combine(message.content)
+        hasher.combine(message.attachments)
+        hasher.combine(message.toolCalls)
+        hasher.combine(message.toolCallID)
+        hasher.combine(message.toolName)
+        return hasher.finalize()
+    }
+
+    nonisolated static func toolsHash(_ tools: [FunctionToolDefinition]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(tools.count)
+        for tool in tools {
+            hasher.combine(tool.name)
+            hasher.combine(tool.description)
+            if let data = try? JSONValue.encode(tool.parameters) {
+                hasher.combine(String(decoding: data, as: UTF8.self))
+            }
+        }
+        return hasher.finalize()
+    }
+
+    nonisolated static func instructionsHash(_ instructions: String?) -> Int {
+        var hasher = Hasher()
+        hasher.combine(instructions ?? "")
+        return hasher.finalize()
+    }
+
+    /// True when `persisted` extends exactly what the session consumed:
+    /// same ids in the same order, same content hashes (the generated
+    /// placeholder entry is exempt), same instructions and tools.
+    nonisolated static func isPrefixExtension(
+        fed: SessionFedState,
+        persisted: [WireMessage],
+        instructionsHash: Int,
+        toolsHash: Int
+    ) -> Bool {
+        guard fed.instructionsHash == instructionsHash, fed.toolsHash == toolsHash else { return false }
+        guard persisted.count >= fed.ids.count else { return false }
+        for index in fed.ids.indices {
+            guard let persistedID = persisted[index].id, persistedID == fed.ids[index] else { return false }
+            if let expected = fed.hashes[index], messageHash(persisted[index]) != expected {
+                return false
+            }
+        }
+        return true
+    }
+
+    // MARK: - Streaming
+
     /// Streams one chat turn as `StreamEvent`s (content, reasoning, usage,
     /// tool calls). The caller drives the loop on the main actor.
     ///
-    /// `request.messages` includes the new user turn as its last element, plus
-    /// all earlier persisted turns for a fresh session. On a fresh session the
-    /// earlier turns become its history and only the final turn is generated
-    /// against; on later turns only unseen messages are appended.
+    /// `request.messages` is the persisted (possibly window-fit) transcript
+    /// ending with the new user turn. A verified session receives only the
+    /// messages it has not consumed; any divergence rebuilds the session
+    /// from `request.messages` so the model always sees the true history.
     func stream(
         _ request: ChatRequest,
         conversationID: UUID
     ) -> AsyncThrowingStream<StreamEvent, Error> {
         AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
-                    let container = try await load(model: request.model)
-                    let all = mlxMessages(from: request.messages)
                     let key = sessionKey(modelID: request.model.id, conversationID: conversationID)
+                    guard !inFlightKeys.contains(key) else {
+                        throw LocalModelServiceError.loadFailed("This conversation is already generating a reply.")
+                    }
+                    inFlightKeys.insert(key)
+                    defer { inFlightKeys.remove(key) }
+
+                    let container = try await load(model: request.model)
+                    let persisted = request.messages
+                    let all = mlxMessages(from: persisted)
 
                     let tools: [ToolSpec]? = request.tools.isEmpty ? nil : request.tools.map { definition in
                         [
@@ -194,15 +370,25 @@ final class LocalModelService {
                             ]
                         ] as [String: any Sendable]
                     }
+                    let instructions = Self.instructionsHash(request.systemPrompt)
+                    let definitionHash = Self.toolsHash(request.tools)
 
                     let session: ChatSession
                     let turnMessages: [Chat.Message]
-                    if let existing = sessions[key] {
+                    if let existing = sessions[key],
+                       let fed = fedStates[key],
+                       Self.isPrefixExtension(
+                           fed: fed, persisted: persisted,
+                           instructionsHash: instructions, toolsHash: definitionHash
+                       ) {
                         session = existing
-                        let fed = fedCounts[key] ?? 0
-                        turnMessages = Array(all.dropFirst(min(fed, all.count)))
-                        if let tools { session.tools = tools }
+                        turnMessages = Array(all.dropFirst(fed.ids.count))
+                        session.tools = tools
                     } else {
+                        // New or diverged transcript: rebuild from persisted
+                        // history so edits/deletes/regenerates are honored.
+                        sessions.removeValue(forKey: key)
+                        fedStates.removeValue(forKey: key)
                         let history = Array(all.dropLast())
                         session = ChatSession(
                             container,
@@ -214,8 +400,10 @@ final class LocalModelService {
                         turnMessages = Array(all.suffix(1))
                     }
 
+                    // Floor of 4096: reasoning models can spend the whole
+                    // budget inside <think> and return a blank answer.
                     session.generateParameters = GenerateParameters(
-                        maxTokens: 2048,
+                        maxTokens: max(4096, Preferences.maxTokens),
                         temperature: Float(request.temperature ?? 0.6),
                         topP: 0.95
                     )
@@ -236,38 +424,59 @@ final class LocalModelService {
                             case .info(let info):
                                 continuation.yield(.usage(TokenUsage(inputTokens: info.promptTokenCount, outputTokens: info.generationTokenCount)))
                             case .rejectedToolCall:
-                                break
+                                continuation.yield(.failure("The model produced a tool call this app could not use. Try rephrasing, or turn off app tools for this chat."))
+                                continuation.finish()
+                                return
                             @unknown default:
                                 break
                             }
                         }
-                        fedCounts[key] = all.count
+                        // Record consumption only for a cleanly finished turn.
+                        var ids = persisted.map(\.id)
+                        var hashes: [Int?] = persisted.map { Self.messageHash($0) }
+                        if let pending = request.pendingAssistantID {
+                            ids.append(pending)
+                            hashes.append(nil)
+                        }
+                        fedStates[key] = SessionFedState(
+                            ids: ids, hashes: hashes,
+                            instructionsHash: instructions, toolsHash: definitionHash
+                        )
                     }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
-    /// Continues the same session with a tool result, preserving its cache.
-    func continueWithToolResult(
+    /// Continues the same session with one round of tool results (all calls
+    /// from the previous round together, in a single generation), preserving
+    /// its cache.
+    func continueWithToolResults(
         conversationID: UUID,
         model: LocalModelInfo,
-        toolCallID: String,
-        toolName: String,
-        result: String
+        results: [(toolCallID: String, toolName: String, result: String)]
     ) -> AsyncThrowingStream<StreamEvent, Error> {
         AsyncThrowingStream { continuation in
-            Task {
+            let task = Task {
                 do {
                     let key = sessionKey(modelID: model.id, conversationID: conversationID)
+                    guard !inFlightKeys.contains(key) else {
+                        throw LocalModelServiceError.loadFailed("This conversation is already generating a reply.")
+                    }
+                    inFlightKeys.insert(key)
+                    defer { inFlightKeys.remove(key) }
+
                     guard let session = sessions[key] else {
                         throw LocalModelServiceError.loadFailed("No active model session for this conversation.")
                     }
-                    let toolMessage: Chat.Message = .tool(result, id: toolCallID, name: toolName)
-                    for try await generation in session.streamDetails(to: [toolMessage]) {
+                    let toolMessages: [Chat.Message] = results.map {
+                        .tool($0.result, id: $0.toolCallID, name: $0.toolName)
+                    }
+                    for try await generation in session.streamDetails(to: toolMessages) {
                         try Task.checkCancellation()
                         switch generation {
                         case .chunk(let text):
@@ -282,7 +491,9 @@ final class LocalModelService {
                         case .info(let info):
                             continuation.yield(.usage(TokenUsage(inputTokens: info.promptTokenCount, outputTokens: info.generationTokenCount)))
                         case .rejectedToolCall:
-                            break
+                            continuation.yield(.failure("The model produced a tool call this app could not use. Try rephrasing, or turn off app tools for this chat."))
+                            continuation.finish()
+                            return
                         @unknown default:
                             break
                         }
@@ -292,6 +503,7 @@ final class LocalModelService {
                     continuation.finish(throwing: error)
                 }
             }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -301,15 +513,37 @@ final class LocalModelService {
         messages.map { message in
             switch message.role {
             case .user:
-                return .user(message.content)
+                return .user(foldedContent(message))
             case .assistant:
-                return .assistant(message.content)
+                return .assistant(foldedContent(message))
             case .system:
                 return .system(message.content)
             case .tool:
                 return .tool(message.content, id: message.toolCallID, name: message.toolName)
             }
         }
+    }
+
+    /// Text-only local models cannot see attachments, so documents fold in
+    /// as their extracted text, and media becomes an explicit marker the
+    /// model can act on (images via the `ocr_image` tool).
+    private func foldedContent(_ message: WireMessage) -> String {
+        var text = message.content
+        for attachment in message.attachments {
+            switch attachment {
+            case .document(let extracted):
+                if !extracted.isEmpty {
+                    text += "\n\n[Attached document]\n" + extracted
+                }
+            case .image:
+                text += "\n\n[Image attached — use the ocr_image tool to read its text.]"
+            case .video:
+                text += "\n\n[Video attached — this local text model cannot watch video.]"
+            case .audio:
+                text += "\n\n[Audio attached — this local text model cannot listen to audio.]"
+            }
+        }
+        return text
     }
 
     private func argumentsString(_ value: [String: MLXLMCommon.JSONValue]) -> String {

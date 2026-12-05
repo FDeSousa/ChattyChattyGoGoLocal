@@ -17,12 +17,18 @@ enum LocalModelContext {
     /// in `LocalModelCatalog` for the authoritative list.
     static let contextLimits: [String: Int] = [
         "qwen3-0.6b-mlx-4bit": 32_768,
-        "qwen3-1.7b-mlx-4bit": 32_768,
+        "llama-3.2-1b-instruct-mlx-4bit": 131_072,
         "gemma-3-1b-it-mlx-4bit": 32_768,
+        "deepseek-r1-distill-qwen-1.5b-mlx-4bit": 131_072,
+        "lfm2-1.2b-mlx-4bit": 128_000,
+        "qwen3-1.7b-mlx-4bit": 32_768,
+        "smollm3-3b-mlx-4bit": 65_536,
         "qwen2.5-3b-instruct-mlx-4bit": 32_768,
         "llama-3.2-3b-instruct-mlx-4bit": 131_072,
+        "phi-4-mini-instruct-mlx-4bit": 131_072,
+        "phi-4-mini-reasoning-mlx-4bit": 131_072,
         "qwen3-4b-mlx-4bit": 32_768,
-        "lamma-3.1-8b-instruct-mlx-4bit": 131_072,
+        "llama-3.1-8b-instruct-mlx-4bit": 131_072,
         "hermes-3-llama-3.1-8b-mlx-4bit": 131_072
     ]
 
@@ -52,16 +58,17 @@ enum ContextWindow {
     static func fit(
         _ messages: [WireMessage],
         systemPrompt: String?,
-        modelID: String
+        modelID: String,
+        additionalTokens: Int = 0
     ) -> Result {
         let budget = max(1_000, LocalModelContext.contextLimit(for: modelID) - outputReserve)
-        var used = String.estimateTokens(in: systemPrompt ?? "")
+        var used = String.estimateTokens(in: systemPrompt ?? "") + max(0, additionalTokens)
 
         var kept: [WireMessage] = []
         var index = messages.count - 1
         while index >= 0 {
             let message = messages[index]
-            let cost = String.estimateTokens(in: message.content) + 8
+            let cost = estimate(message) + 8
             if used + cost > budget, kept.count >= minimumKeptMessages {
                 break
             }
@@ -76,5 +83,25 @@ enum ContextWindow {
             trimmed: index + 1,
             estimatedTokens: used
         )
+    }
+
+    /// Rough token cost of one wire message, including attachment payloads
+    /// (extracted document text and base64 media at ~4 characters/token).
+    private static func estimate(_ message: WireMessage) -> Int {
+        var characters = message.content.count
+        characters += message.toolCallID?.count ?? 0
+        characters += message.toolName?.count ?? 0
+        for call in message.toolCalls {
+            characters += call.name.count + call.arguments.count
+        }
+        for attachment in message.attachments {
+            switch attachment {
+            case .document(let text):
+                characters += text.count
+            case .image(_, let base64), .video(_, let base64), .audio(_, let base64):
+                characters += base64.count
+            }
+        }
+        return Int((Double(characters) / 4).rounded(.up))
     }
 }

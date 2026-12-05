@@ -30,6 +30,7 @@ struct OnboardingView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     if step != .welcome {
                         Button("Back") { step = .welcome }
+                            .disabled(downloading)
                     }
                 }
             }
@@ -137,6 +138,7 @@ struct OnboardingView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                .disabled(downloading)
 
                 if let selected = LocalModelCatalog.presetModels.first(where: { $0.id == selectedModel }) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -147,6 +149,11 @@ struct OnboardingView: View {
                         Text(selected.compatibleDevice)
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
+                        if Int64(selected.runtimeMemoryEstimate) > Int64(ProcessInfo.processInfo.physicalMemory) / 2 {
+                            Label("Large for this device — it may use most of the available memory.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -190,7 +197,9 @@ struct OnboardingView: View {
         downloadError = nil
         do {
             _ = try await LocalModelService.shared.load(model: model) { fraction in
-                Task { @MainActor in downloadProgress = fraction }
+                if abs(fraction - downloadProgress) >= 0.01 || fraction >= 1 {
+                    downloadProgress = fraction
+                }
             }
             appState.refreshLocalModels()
             appState.completeOnboarding(modelID: model.id)

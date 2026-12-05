@@ -1,3 +1,4 @@
+import HuggingFace
 import SwiftUI
 
 /// The local-model library: presets sized for constrained Apple Silicon, plus
@@ -10,6 +11,7 @@ struct LocalModelsView: View {
     @State private var customError: String?
     @State private var downloadingID: String?
     @State private var downloadProgress: Double = 0
+    @State private var isImportingCustom = false
 
     var body: some View {
         List {
@@ -50,6 +52,12 @@ struct LocalModelsView: View {
                     Label("Download model", systemImage: "arrow.down.circle")
                 }
                 .disabled(customRepositoryID.trimmingCharacters(in: .whitespaces).isEmpty || downloadingID != nil)
+                if isImportingCustom {
+                    ProgressView(value: downloadProgress) {
+                        Text("Downloading…")
+                    }
+                    .progressViewStyle(.linear)
+                }
                 Text("Only MLX-format repositories with safetensors weights can run. The repository ID is accepted — the app derives the rest from the model card.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
@@ -75,7 +83,9 @@ struct LocalModelsView: View {
         Task {
             do {
                 _ = try await LocalModelService.shared.load(model: model) { fraction in
-                    Task { @MainActor in downloadProgress = fraction }
+                    if abs(fraction - downloadProgress) >= 0.01 || fraction >= 1 {
+                        downloadProgress = fraction
+                    }
                 }
                 appState.refreshLocalModels()
                 appState.setDefaultModel(model.id)
@@ -88,9 +98,10 @@ struct LocalModelsView: View {
     }
 
     private func delete(_ model: LocalModelInfo) {
-        guard let directory = model.downloadedDirectory else { return }
-        try? FileManager.default.removeItem(at: directory)
-        LocalModelService.shared.unloadAll()
+        // Refuse while this model is downloading; the row also disables it.
+        guard downloadingID != model.id else { return }
+        LocalModelService.shared.unload(modelID: model.id)
+        LocalModelDownloadStore.deleteRepository(model.repositoryID)
         appState.refreshLocalModels()
     }
 
@@ -98,27 +109,32 @@ struct LocalModelsView: View {
         let repositoryID = customRepositoryID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !repositoryID.isEmpty else { return }
         customError = nil
-        guard repositoryID.contains("/") else {
+        guard HuggingFace.Repo.ID(rawValue: repositoryID) != nil else {
             customError = "Repository IDs look like `mlx-community/Qwen3-4B-4bit`."
             return
         }
-        let safe = repositoryID.replacingOccurrences(of: "/", with: "__")
+        // No preset directory: the loader must download via the repository
+        // ID (a non-existent local directory would skip the downloader and
+        // fail). Downloaded state is derived from the hub cache on refresh.
         let model = LocalModelInfo(
-            id: safe,
+            id: repositoryID,
             displayName: repositoryID.components(separatedBy: "/").last ?? repositoryID,
             repositoryID: repositoryID,
             downloadSizeBytes: 0,
             runtimeMemoryEstimate: 0,
             summary: "Custom Hugging Face model.",
             bestFor: ["Custom evaluation"],
-            parameters: "Unknown",
-            downloadedDirectory: LocalModelCatalog.localModelsDirectory.appendingPathComponent(safe, isDirectory: true)
+            parameters: "Unknown"
         )
         downloadingID = model.id
+        isImportingCustom = true
+        downloadProgress = 0
         Task {
             do {
                 _ = try await LocalModelService.shared.load(model: model) { fraction in
-                    Task { @MainActor in downloadProgress = fraction }
+                    if abs(fraction - downloadProgress) >= 0.01 || fraction >= 1 {
+                        downloadProgress = fraction
+                    }
                 }
                 appState.refreshLocalModels()
                 appState.setDefaultModel(model.id)
@@ -126,6 +142,7 @@ struct LocalModelsView: View {
                 customError = error.localizedDescription
             }
             downloadingID = nil
+            isImportingCustom = false
             downloadProgress = 0
         }
     }
@@ -187,6 +204,7 @@ private struct LocalModelRow: View {
                     Button("Delete", role: .destructive) { onDelete() }
                         .buttonStyle(.plain)
                         .controlSize(.small)
+                        .disabled(isDownloading)
                 }
             } else {
                 Button("Download") { onDownload() }
