@@ -29,7 +29,12 @@ enum LocalModelContext {
         "phi-4-mini-reasoning-mlx-4bit": 131_072,
         "qwen3-4b-mlx-4bit": 32_768,
         "llama-3.1-8b-instruct-mlx-4bit": 131_072,
-        "hermes-3-llama-3.1-8b-mlx-4bit": 131_072
+        "hermes-3-llama-3.1-8b-mlx-4bit": 131_072,
+        "lfm3-1.7b-mlx-4bit": 262_144,
+        "minicpm5-2b-mlx": 131_072,
+        "qwen3.5-0.8b-mlx-4bit": 262_144,
+        "qwen3.5-2b-mlx-4bit": 262_144,
+        "gemma-3n-e2b-it-lm-mlx-4bit": 32_768
     ]
 
     static func contextLimit(for modelID: String) -> Int {

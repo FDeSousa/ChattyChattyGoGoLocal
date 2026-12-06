@@ -132,6 +132,31 @@ enum StreamEvent: Sendable {
     case failure(String)
 }
 
+/// How well a model's memory estimate fits this device.
+enum DeviceSuitability: Equatable, Sendable {
+    case comfortable
+    case suitable
+    case tight
+    case tooLarge
+
+    var label: String {
+        switch self {
+        case .comfortable: "Runs comfortably on this device"
+        case .suitable: "Should run on this device"
+        case .tight: "Tight on this device — may be killed under memory pressure"
+        case .tooLarge: "Too large for this device"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .comfortable, .suitable: "checkmark.circle.fill"
+        case .tight: "exclamationmark.triangle.fill"
+        case .tooLarge: "xmark.octagon.fill"
+        }
+    }
+}
+
 /// A local on-device model, with its source repository and storage footprint.
 struct LocalModelInfo: Identifiable, Hashable, Sendable {
     let id: String
@@ -153,6 +178,13 @@ struct LocalModelInfo: Identifiable, Hashable, Sendable {
     /// True when local files already exist in the app sandbox.
     var isDownloaded: Bool { downloadedDirectory != nil }
     var downloadedDirectory: URL?
+    /// Input kinds this build actually feeds the model. The app's local
+    /// runtime is text-only today, so multimodal bases ship as their
+    /// language-model exports and declare ["Text"] (see their summaries).
+    var inputModalities: [String]
+    /// Whether this model's tool-call format is known to MLX — the picker
+    /// badges it as "Tools". Other models may still attempt tools.
+    var toolCalling: Bool
 
     var formattedSize: String {
         let formatter = ByteCountFormatter()
@@ -168,13 +200,42 @@ struct LocalModelInfo: Identifiable, Hashable, Sendable {
         return formatter.string(fromByteCount: runtimeMemoryEstimate)
     }
 
-    var compatibleDevice: String {
-        let deviceGiB = ProcessInfo.processInfo.physicalMemory / 1_073_741_824
-        if isDeviceOptimized { return "Designed for mobile / 8 GiB-class devices" }
-        if downloadSizeBytes <= 2 * 1_073_741_824 {
-            return "Practical on 8 GiB-class devices • this device: \(deviceGiB) GiB"
+    /// Short capability line for pickers: modalities, context, tool support.
+    var capabilityLine: String {
+        var parts = inputModalities
+        parts.append(formattedContext)
+        if toolCalling { parts.append("Tools") }
+        return parts.joined(separator: " · ")
+    }
+
+    var formattedContext: String {
+        let limit = LocalModelContext.contextLimit(for: id)
+        if limit >= 1_048_576, limit % 1_048_576 == 0 {
+            return "\(limit / 1_048_576)M context"
         }
-        return "May need a higher-memory Apple Silicon device • this device: \(deviceGiB) GiB"
+        // Limits are recorded in both binary (131_072) and decimal
+        // (128_000) forms; display whichever round number matches.
+        let thousands = limit % 1_000 == 0 ? limit / 1_000 : limit / 1_024
+        return "\(thousands)K context"
+    }
+
+    var isMultimodal: Bool { inputModalities.count > 1 }
+
+    /// How this model fits the current device's memory. Thresholds are
+    /// fractions of total RAM: iOS will jetsam an app whose footprint grows
+    /// past roughly half of device memory, so estimates above that are
+    /// flagged tight/too-large rather than discovered by crashing.
+    func suitability(physicalMemoryBytes: UInt64) -> DeviceSuitability {
+        guard physicalMemoryBytes > 0, runtimeMemoryEstimate > 0 else { return .suitable }
+        let ratio = Double(runtimeMemoryEstimate) / Double(physicalMemoryBytes)
+        if ratio <= 0.30 { return .comfortable }
+        if ratio <= 0.50 { return .suitable }
+        if ratio <= 0.70 { return .tight }
+        return .tooLarge
+    }
+
+    var suitability: DeviceSuitability {
+        suitability(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)
     }
 
     init(
@@ -189,7 +250,9 @@ struct LocalModelInfo: Identifiable, Hashable, Sendable {
         parameters: String,
         isDeviceOptimized: Bool = false,
         privacyNote: String? = nil,
-        downloadedDirectory: URL? = nil
+        downloadedDirectory: URL? = nil,
+        inputModalities: [String] = ["Text"],
+        toolCalling: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -203,6 +266,8 @@ struct LocalModelInfo: Identifiable, Hashable, Sendable {
         self.isDeviceOptimized = isDeviceOptimized
         self.privacyNote = privacyNote
         self.downloadedDirectory = downloadedDirectory
+        self.inputModalities = inputModalities
+        self.toolCalling = toolCalling
     }
 
     var statusLabel: String {
@@ -359,6 +424,18 @@ enum LocalModelCatalog {
             isDeviceOptimized: true
         ),
         LocalModelInfo(
+            id: "qwen3.5-0.8b-mlx-4bit",
+            displayName: "Qwen3.5 0.8B 4-bit (text)",
+            repositoryID: "mlx-community/Qwen3.5-0.8B-4bit",
+            downloadSizeBytes: 670_000_000,
+            runtimeMemoryEstimate: 950_000_000,
+            summary: "Text path of Alibaba's smallest Qwen3.5 — the full model is multimodal, vision is not in this build. MMLU-Pro 42.3 (thinking).",
+            bestFor: ["Smoke tests", "Constrained hosts", "Tools"],
+            parameters: "0.8B",
+            isDeviceOptimized: true,
+            toolCalling: true
+        ),
+        LocalModelInfo(
             id: "llama-3.2-1b-instruct-mlx-4bit",
             displayName: "Llama 3.2 1B Instruct 4-bit",
             repositoryID: "mlx-community/Llama-3.2-1B-Instruct-4bit",
@@ -400,7 +477,8 @@ enum LocalModelCatalog {
             summary: "Liquid AI edge model with first-class tool calling — the Liquid pick that runs in MLX today.",
             bestFor: ["Tool use", "Agents", "Tiny hosts"],
             parameters: "1.2B",
-            isDeviceOptimized: true
+            isDeviceOptimized: true,
+            toolCalling: true
         ),
         // Small chat tier — the practical 8 GiB sweet spot.
         LocalModelInfo(
@@ -415,6 +493,30 @@ enum LocalModelCatalog {
             isDeviceOptimized: true
         ),
         LocalModelInfo(
+            id: "lfm3-1.7b-mlx-4bit",
+            displayName: "LFM3 1.7B 4-bit",
+            repositoryID: "LiquidAI/LFM3-1.7B-MLX-4bit",
+            downloadSizeBytes: 990_000_000,
+            runtimeMemoryEstimate: 1_400_000_000,
+            summary: "Liquid AI tri-hybrid model built for the edge (LiveCodeBench 73.5) with a 256K context.",
+            bestFor: ["Reasoning", "Tools", "Long context"],
+            parameters: "1.7B",
+            isDeviceOptimized: true,
+            toolCalling: true
+        ),
+        LocalModelInfo(
+            id: "minicpm5-2b-mlx",
+            displayName: "MiniCPM5 2B (MLX)",
+            repositoryID: "openbmb/MiniCPM5-2B-MLX",
+            downloadSizeBytes: 1_420_000_000,
+            runtimeMemoryEstimate: 1_900_000_000,
+            summary: "OpenBMB's 2026 small reasoner (AIME'25 86.5); English and Chinese, 128K context.",
+            bestFor: ["Reasoning", "Tools", "Bilingual EN/ZH"],
+            parameters: "2B",
+            isDeviceOptimized: true,
+            toolCalling: true
+        ),
+        LocalModelInfo(
             id: "smollm3-3b-mlx-4bit",
             displayName: "SmolLM3 3B 4-bit",
             repositoryID: "mlx-community/SmolLM3-3B-4bit",
@@ -424,6 +526,18 @@ enum LocalModelCatalog {
             bestFor: ["General assistance", "Reasoning"],
             parameters: "3B",
             isDeviceOptimized: true
+        ),
+        LocalModelInfo(
+            id: "qwen3.5-2b-mlx-4bit",
+            displayName: "Qwen3.5 2B 4-bit (text)",
+            repositoryID: "mlx-community/Qwen3.5-2B-4bit",
+            downloadSizeBytes: 1_740_000_000,
+            runtimeMemoryEstimate: 2_300_000_000,
+            summary: "Text path of Qwen3.5 2B — the full model is multimodal, vision is not in this build. 256K context.",
+            bestFor: ["General assistance", "Reasoning", "Tools"],
+            parameters: "2.3B",
+            isDeviceOptimized: true,
+            toolCalling: true
         ),
         LocalModelInfo(
             id: "qwen2.5-3b-instruct-mlx-4bit",
@@ -478,6 +592,17 @@ enum LocalModelCatalog {
             summary: "Best ≤4B 2025 reasoner (MMLU 73.0); 32K (128K YaRN).",
             bestFor: ["Structured answers", "Reasoning"],
             parameters: "4B",
+            isDeviceOptimized: true
+        ),
+        LocalModelInfo(
+            id: "gemma-3n-e2b-it-lm-mlx-4bit",
+            displayName: "Gemma 3n E2B Instruct (text) 4-bit",
+            repositoryID: "mlx-community/gemma-3n-E2B-it-lm-4bit",
+            downloadSizeBytes: 2_550_000_000,
+            runtimeMemoryEstimate: 3_400_000_000,
+            summary: "Google's mobile-first Gemma in its language-model export — text only in this build. Full embeddings make the download larger than the effective 1.1 GB suggests.",
+            bestFor: ["General assistance", "Multilingual"],
+            parameters: "2B eff",
             isDeviceOptimized: true
         ),
         // Reference tier — for measuring memory/speed on constrained hosts.

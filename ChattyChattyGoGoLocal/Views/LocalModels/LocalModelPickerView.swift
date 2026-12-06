@@ -24,23 +24,32 @@ struct LocalModelPickerView: View {
                         }
                     }
                 } else {
+                    Section {
+                        Text("This device has \(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) of memory. Suitability compares each model's estimate with that.")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
                     Section("On this device") {
                         ForEach(models) { model in
                             Button {
                                 selection = model.id
                                 dismiss()
                             } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
+                                HStack(alignment: .top) {
+                                    VStack(alignment: .leading, spacing: 4) {
                                         Text(model.displayName)
                                             .font(.headline)
+                                            .fixedSize(horizontal: false, vertical: true)
                                         Text(model.summary)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                        Text("\(model.parameters) · \(model.formattedSize) · runs locally")
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text("\(model.parameters) · \(model.formattedSize) download · \(model.formattedMemory) memory")
                                             .font(.caption2)
                                             .foregroundStyle(.tertiary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        ModelCapabilityChips(model: model)
+                                        SuitabilityLabel(model: model)
                                     }
                                     Spacer()
                                     if selection == model.id {

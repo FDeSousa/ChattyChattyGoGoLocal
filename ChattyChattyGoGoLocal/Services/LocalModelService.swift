@@ -412,6 +412,8 @@ final class LocalModelService {
                         for try await generation in session.streamDetails(to: turnMessages) {
                             try Task.checkCancellation()
                             switch generation {
+                            case .reasoning(let text):
+                                if !text.isEmpty { continuation.yield(.reasoning(text)) }
                             case .chunk(let text):
                                 if !text.isEmpty { continuation.yield(.content(text)) }
                             case .toolCall(let toolCall):
@@ -479,6 +481,8 @@ final class LocalModelService {
                     for try await generation in session.streamDetails(to: toolMessages) {
                         try Task.checkCancellation()
                         switch generation {
+                        case .reasoning(let text):
+                            if !text.isEmpty { continuation.yield(.reasoning(text)) }
                         case .chunk(let text):
                             if !text.isEmpty { continuation.yield(.content(text)) }
                         case .toolCall(let toolCall):

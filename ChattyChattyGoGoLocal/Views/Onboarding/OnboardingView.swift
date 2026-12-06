@@ -127,11 +127,13 @@ struct OnboardingView: View {
 
                 Picker("Model", selection: $selectedModel) {
                     ForEach(LocalModelCatalog.presetModels) { model in
-                        VStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: 3) {
                             Text("\(model.displayName) · \(model.parameters)")
-                            Text("\(model.formattedSize) download · \(model.formattedMemory) memory")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("\(model.formattedSize) download · \(model.formattedMemory) memory · \(model.capabilityLine)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .tag(model.id)
                     }
@@ -146,14 +148,8 @@ struct OnboardingView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text(selected.compatibleDevice)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                        if Int64(selected.runtimeMemoryEstimate) > Int64(ProcessInfo.processInfo.physicalMemory) / 2 {
-                            Label("Large for this device — it may use most of the available memory.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
+                        ModelCapabilityChips(model: selected)
+                        SuitabilityLabel(model: selected)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }

@@ -124,4 +124,42 @@ final class LocalModelServiceFeedTests: XCTestCase {
         try FileManager.default.removeItem(at: blob)
         XCTAssertFalse(LocalModelDownloadStore.isReadySnapshot(snapshot))
     }
+
+    func testSuitabilityThresholdsOnAn8GiBDevice() {
+        let eightGiB: UInt64 = 8 * 1_073_741_824
+        func model(estimateGB: Double) -> LocalModelInfo {
+            LocalModelInfo(
+                id: "fixture",
+                displayName: "Fixture",
+                repositoryID: "org/fixture",
+                downloadSizeBytes: Int64(estimateGB * 1e9),
+                runtimeMemoryEstimate: Int64(estimateGB * 1e9),
+                summary: "",
+                bestFor: [],
+                parameters: "1B"
+            )
+        }
+        XCTAssertEqual(model(estimateGB: 1.0).suitability(physicalMemoryBytes: eightGiB), .comfortable)
+        XCTAssertEqual(model(estimateGB: 3.5).suitability(physicalMemoryBytes: eightGiB), .suitable)
+        XCTAssertEqual(model(estimateGB: 5.0).suitability(physicalMemoryBytes: eightGiB), .tight)
+        XCTAssertEqual(model(estimateGB: 7.0).suitability(physicalMemoryBytes: eightGiB), .tooLarge)
+        // The same model that is tight on 8 GiB is comfortable on 16 GiB.
+        XCTAssertEqual(model(estimateGB: 5.0).suitability(physicalMemoryBytes: eightGiB * 2), .comfortable)
+    }
+
+    func testCapabilityLine() {
+        let tools = LocalModelInfo(
+            id: "lfm2-1.2b-mlx-4bit",
+            displayName: "LFM2",
+            repositoryID: "mlx-community/LFM2-1.2B-4bit",
+            downloadSizeBytes: 700_000_000,
+            runtimeMemoryEstimate: 900_000_000,
+            summary: "",
+            bestFor: [],
+            parameters: "1.2B",
+            toolCalling: true
+        )
+        XCTAssertEqual(tools.capabilityLine, "Text · 128K context · Tools")
+        XCTAssertFalse(tools.isMultimodal)
+    }
 }

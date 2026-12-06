@@ -21,6 +21,16 @@ struct LocalModelsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("This device") {
+                LabeledContent("Memory", value: Self.memoryDescription)
+                LabeledContent("Free space", value: Self.freeSpaceDescription)
+                let fitting = appState.localModels.filter { $0.suitability == .comfortable || $0.suitability == .suitable }.count
+                LabeledContent("Models that fit", value: "\(fitting) of \(appState.localModels.count)")
+                Text("Suitability compares each model's memory estimate with this device's RAM. Models are grouped presets first, then your imports.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
             Section("Device-friendly presets") {
                 ForEach(appState.localModels) { model in
                     LocalModelRow(
@@ -148,6 +158,19 @@ struct LocalModelsView: View {
     }
 }
 
+extension LocalModelsView {
+    fileprivate static var memoryDescription: String {
+        ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)
+    }
+
+    fileprivate static var freeSpaceDescription: String {
+        let url = URL(fileURLWithPath: NSHomeDirectory())
+        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+              let capacity = values.volumeAvailableCapacityForImportantUsage else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: capacity, countStyle: .file)
+    }
+}
+
 private struct LocalModelRow: View {
     let model: LocalModelInfo
     let isDefault: Bool
@@ -184,12 +207,12 @@ private struct LocalModelRow: View {
             HStack(spacing: 10) {
                 Label(model.formattedSize, systemImage: "externaldrive")
                 Label(model.formattedMemory + " memory", systemImage: "memorychip")
-                Text(model.compatibleDevice)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
             }
             .font(.caption2)
             .foregroundStyle(.tertiary)
+
+            ModelCapabilityChips(model: model)
+            SuitabilityLabel(model: model)
 
             if isDownloading {
                 ProgressView(value: progress) {
